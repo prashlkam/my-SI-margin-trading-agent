@@ -32,7 +32,6 @@ PLAN="${AZ_PLAN_NAME:-plan-margin-agent-free}"
 ENABLE_EASY_AUTH="${ENABLE_EASY_AUTH:-1}"
 SETUP_GITHUB_OIDC="${SETUP_GITHUB_OIDC:-0}"
 GITHUB_REPO="${GITHUB_REPO:-prashlkam/my-SI-margin-trading-agent}"
-HOST="${APP}.azurewebsites.net"
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -67,6 +66,9 @@ else
   say "Creating web app $APP (Python 3.11)"
   az webapp create -g "$RG" -n "$APP" -p "$PLAN" --runtime "PYTHON:3.11" -o none
 fi
+
+# Newer apps get a regional hostname (<app>-<hash>.<region>.azurewebsites.net), not <app>.azurewebsites.net.
+HOST="$(az webapp show -g "$RG" -n "$APP" --query defaultHostName -o tsv)"
 
 # --- Site configuration ------------------------------------------------------
 say "Configuring startup command, HTTPS-only, TLS 1.2, health check"

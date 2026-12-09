@@ -87,6 +87,46 @@ credentials_cache = {
     }
 }
 
+# Fyers session persisted on the app's private storage so an App Service restart (frequent
+# on F1) doesn't log Fyers out. The PIN is never written here - set it as App Setting FYERS_PIN.
+FYERS_SESSION_FILE = os.path.join(DATA_DIR, "fyers_session.json")
+FYERS_PERSISTED_FIELDS = ("app_id", "secret_id", "redirect_uri", "access_token", "refresh_token")
+
+
+def load_fyers_session():
+    try:
+        with open(FYERS_SESSION_FILE, "r") as f:
+            saved = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        logger.warning(f"Could not read saved Fyers session: {e}")
+        return
+    creds = credentials_cache["fyers"]
+    for field in FYERS_PERSISTED_FIELDS:
+        value = saved.get(field)
+        if not value:
+            continue
+        # App Settings win for app config; saved tokens are fresher than env seeds.
+        if field in ("access_token", "refresh_token") or not creds.get(field):
+            creds[field] = value
+
+
+def save_fyers_session():
+    creds = credentials_cache["fyers"]
+    data = {k: creds.get(k, "") for k in FYERS_PERSISTED_FIELDS}
+    tmp = FYERS_SESSION_FILE + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, FYERS_SESSION_FILE)
+    except Exception as e:
+        logger.warning(f"Could not save Fyers session: {e}")
+
+
+load_fyers_session()
+
 # Fyers OAuth `state` values issued by /api/fyers/login-url -> expiry (epoch seconds)
 fyers_oauth_states: Dict[str, float] = {}
 # Pre-open session gate bookkeeping
@@ -107,6 +147,27 @@ def get_users() -> List[Dict[str, str]]:
             return json.load(f)
     except Exception:
         return []
+
+# Registration is open only until the first account exists (the owner), unless
+# ALLOW_REGISTRATION=true. Anyone who registers can control the trading agent.
+ALLOW_REGISTRATION = os.environ.get("ALLOW_REGISTRATION", "").strip().lower() in ("1", "true", "yes", "on")
+PBKDF2_ITERATIONS = 200_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS).hex()
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    if stored.startswith("pbkdf2_sha256$"):
+        _, iterations, salt, digest = stored.split("$")
+        candidate = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(iterations)).hex()
+        return secrets.compare_digest(candidate, digest)
+    # Legacy unsalted SHA-256 hashes (upgraded on next successful login).
+    return secrets.compare_digest(hashlib.sha256(password.encode()).hexdigest(), stored)
+
 
 def save_users(users: List[Dict[str, str]]):
     try:
@@ -153,6 +214,7 @@ def ensure_fyers_session() -> bool:
             creds["access_token"] = fyers_auth.refresh_access_token(
                 creds["app_id"], creds["secret_id"], creds["refresh_token"], creds["pin"])
             if fyers_broker.connect(creds):
+                save_fyers_session()
                 agent.log("Fyers access token refreshed via refresh_token.", "WARNING")
                 return True
         except Exception as e:
@@ -325,6 +387,8 @@ class BacktestModel(BaseModel):
 @app.post("/api/register")
 def register_user(data: AuthModel):
     users = get_users()
+    if users and not ALLOW_REGISTRATION:
+        raise HTTPException(status_code=403, detail="Registration is closed. Ask the owner to set ALLOW_REGISTRATION=true.")
     username_lower = data.username.strip().lower()
     if not username_lower:
         raise HTTPException(status_code=400, detail="Username cannot be empty")
@@ -334,8 +398,7 @@ def register_user(data: AuthModel):
         if u["username"].lower() == username_lower:
             raise HTTPException(status_code=400, detail="Username already exists")
     
-    hashed_password = hashlib.sha256(data.password.encode()).hexdigest()
-    users.append({"username": data.username, "password": hashed_password})
+    users.append({"username": data.username, "password": hash_password(data.password)})
     save_users(users)
     return {"status": "success", "message": "User registered successfully"}
 
@@ -343,17 +406,18 @@ def register_user(data: AuthModel):
 def login_user(response: Response, data: AuthModel):
     users = get_users()
     username_lower = data.username.strip().lower()
-    hashed_password = hashlib.sha256(data.password.encode()).hexdigest()
-    
     user_match = None
     for u in users:
-        if u["username"].lower() == username_lower and u["password"] == hashed_password:
+        if u["username"].lower() == username_lower and verify_password(data.password, u["password"]):
             user_match = u
             break
-            
+
     if not user_match:
         raise HTTPException(status_code=401, detail="Invalid username or password")
-        
+    if not user_match["password"].startswith("pbkdf2_sha256$"):
+        user_match["password"] = hash_password(data.password)
+        save_users(users)
+
     token = secrets.token_hex(16)
     active_sessions[token] = user_match["username"]
     
@@ -720,9 +784,11 @@ def save_fyers_credentials(keys: Dict[str, str]):
     for field in ("app_id", "secret_id", "redirect_uri", "pin", "access_token", "refresh_token"):
         if keys.get(field):
             creds[field] = keys[field].strip()
+    save_fyers_session()
 
     if keys.get("access_token"):
         if fyers_broker.connect(creds):
+            save_fyers_session()
             agent.log("Successfully authenticated with FYERS using a supplied access token.", "INFO")
             return {"status": "success", "message": "Successfully authenticated."}
         raise HTTPException(status_code=400, detail="Fyers rejected the access token. Use 'Login with Fyers' instead.")
@@ -752,6 +818,7 @@ def fyers_callback(auth_code: Optional[str] = None, state: Optional[str] = None,
         agent.log(f"Fyers token exchange failed: {e}", "ERROR")
         return RedirectResponse("/?fyers_error=token_exchange_failed", status_code=303)
     creds.update(tokens)
+    save_fyers_session()
     if not fyers_broker.connect(creds):
         return RedirectResponse("/?fyers_error=connect_failed", status_code=303)
 

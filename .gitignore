@@ -9,3 +9,4 @@ data_files/trader.lock*
 data_files/kill_switch.json
 data_files/risk_state.json
 data_files/cpu_usage.json
+data_files/fyers_session.json*
